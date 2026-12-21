@@ -76,6 +76,37 @@ export function authorizeQuantity(user: Actor, input: QuantityInput) {
     return;
   throw new InventoryError("This operation is not allowed for your role");
 }
+/**
+ * Repeats the last value until the list has one of a few lengths. A query whose
+ * text never changes is prepared once per connection; a new list length would
+ * cost another trip to the database.
+ */
+export function padded<T>(list: T[]) {
+  let size = 1;
+  while (size < list.length) size *= 4;
+  return list.length ? [...list, ...Array<T>(size - list.length).fill(list[list.length - 1])] : list;
+}
+/**
+ * Locks these products and returns them, in one query. Product locks serialize
+ * central and all location balance changes for a product; the fixed ID order
+ * keeps two saves from deadlocking.
+ */
+export async function lockProducts(tx: Prisma.TransactionClient, ids: string[]) {
+  if (!ids.length) return new Map<string, LockedProduct>();
+  const rows = await tx.$queryRaw<LockedProduct[]>`
+    SELECT id, name, active, unit, averageCost, stock FROM Product
+    WHERE id IN (${Prisma.join(padded([...new Set(ids)].sort()))}) ORDER BY id FOR UPDATE`;
+  return new Map(rows.map((p) => [p.id, p]));
+}
+export type LockedProduct = {
+  id: string;
+  name: string;
+  active: boolean | number;
+  unit: string;
+  averageCost: Prisma.Decimal;
+  /** Sellable stock at the central warehouse. */
+  stock: Prisma.Decimal;
+};
 export function packedPieces(boxes: number, size: number, loose: number) {
   const n = D(boxes).mul(size).plus(loose);
   ensure(
@@ -115,9 +146,8 @@ export async function executeQuantity(raw: unknown, user: Actor) {
             );
             return { id: cached.id };
           }
-          // Product locks serialize central and all location balance changes for a product.
-          for (const id of input.items.map((i) => i.productId).sort())
-            await tx.$queryRaw`SELECT id FROM Product WHERE id = ${id} FOR UPDATE`;
+          const productIds = input.items.map((i) => i.productId);
+          const products = await lockProducts(tx, productIds);
           if (
             ["ASSIGN", "BRANCH_RETURN"].includes(input.type) ||
             ([
@@ -155,15 +185,15 @@ export async function executeQuantity(raw: unknown, user: Actor) {
               "This operation is available for central inventory only",
             );
           }
-          let source: Awaited<
-            ReturnType<typeof tx.quantityEvent.findUnique>
+          let sourceLines: Map<
+            string,
+            { id: string; quantity: Prisma.Decimal; processed: Prisma.Decimal }
           > | null = null;
           if (["RECEIVE", "RETURN"].includes(input.type)) {
             ensure(input.sourceId, "Select the original dispatch or sale");
-            await tx.$queryRaw`SELECT id FROM QuantityEvent WHERE id = ${input.sourceId} FOR UPDATE`;
-            source = await tx.quantityEvent.findUnique({
-              where: { id: input.sourceId },
-            });
+            const [source] = await tx.$queryRaw<
+              { id: string; type: string; ownerId: string }[]
+            >`SELECT id, type, ownerId FROM QuantityEvent WHERE id = ${input.sourceId} FOR UPDATE`;
             ensure(
               source &&
                 source.type ===
@@ -178,6 +208,10 @@ export async function executeQuantity(raw: unknown, user: Actor) {
               input.type !== "RECEIVE" || input.ownerId === CENTRAL,
               "Dispatches must be received into central inventory",
             );
+            const lines = await tx.quantityLine.findMany({
+              where: { eventId: source.id, productId: { in: productIds } },
+            });
+            sourceLines = new Map(lines.map((l) => [l.productId, l]));
           }
           const event = await tx.quantityEvent.create({
             data: {
@@ -191,21 +225,25 @@ export async function executeQuantity(raw: unknown, user: Actor) {
               notes: input.notes,
             },
           });
+          const assigned =
+            user.role === "BRANCH_MANAGER"
+              ? new Set(
+                  (
+                    await tx.locationBalance.findMany({
+                      where: { ownerId: user.id, productId: { in: productIds } },
+                      select: { productId: true },
+                    })
+                  ).map((b) => b.productId),
+                )
+              : null;
+          // Ledger rows are collected and written together after the stock updates.
+          const movements: Prisma.StockMovementCreateManyInput[] = [];
           for (const line of input.items) {
-            if (user.role === "BRANCH_MANAGER") {
-              const assigned = await tx.locationBalance.findUnique({
-                where: {
-                  ownerId_productId: {
-                    ownerId: user.id,
-                    productId: line.productId,
-                  },
-                },
-              });
-              ensure(assigned, "Product is not assigned to your branch");
-            }
-            const product = await tx.product.findUnique({
-              where: { id: line.productId },
-            });
+            ensure(
+              !assigned || assigned.has(line.productId),
+              "Product is not assigned to your branch",
+            );
+            const product = products.get(line.productId);
             ensure(product, "Product not found");
             ensure(
               product.active ||
@@ -232,13 +270,6 @@ export async function executeQuantity(raw: unknown, user: Actor) {
               bucket:
                 "quantity" | "damaged" | "expired" | "quarantined" = "quantity",
             ) => {
-              await tx.locationBalance.upsert({
-                where: {
-                  ownerId_productId: { ownerId, productId: product.id },
-                },
-                create: { ownerId, productId: product.id, quantity: "0" },
-                update: {},
-              });
               const changed = await tx.locationBalance.updateMany({
                 where: {
                   ownerId,
@@ -251,6 +282,17 @@ export async function executeQuantity(raw: unknown, user: Actor) {
                   [bucket]: { increment: qty.mul(direction).toString() },
                 },
               });
+              // First stock of this product here: the row does not exist yet.
+              if (!changed.count && direction > 0) {
+                await tx.locationBalance.createMany({
+                  data: {
+                    ownerId,
+                    productId: product.id,
+                    [bucket]: line.quantity,
+                  },
+                });
+                return;
+              }
               ensure(
                 changed.count === 1,
                 `Insufficient assigned/ready stock: ${product.name}`,
@@ -275,29 +317,24 @@ export async function executeQuantity(raw: unknown, user: Actor) {
                 changed.count === 1,
                 `Insufficient ${bucket} stock: ${product.name}`,
               );
-              await tx.stockMovement.create({
-                data: {
-                  productId: product.id,
-                  type: input.type,
-                  bucket:
-                    bucket === "stock" ? "SELLABLE" : bucket.toUpperCase(),
-                  quantity: qty.mul(direction).toString(),
-                  unitCost: product.averageCost,
-                  reference: event.id,
-                  reason: input.notes,
-                },
+              movements.push({
+                productId: product.id,
+                type: input.type,
+                bucket: bucket === "stock" ? "SELLABLE" : bucket.toUpperCase(),
+                quantity: qty.mul(direction).toString(),
+                unitCost: product.averageCost,
+                reference: event.id,
+                reason: input.notes,
               });
             };
-            if (source) {
-              const original = await tx.quantityLine.findFirst({
-                where: { eventId: source.id, productId: product.id },
-              });
+            if (sourceLines) {
+              const original = sourceLines.get(product.id);
               ensure(
                 original &&
                   D(original.quantity).minus(original.processed).gte(qty),
                 `Quantity exceeds remaining original quantity: ${product.name}`,
               );
-              await tx.quantityLine.update({
+              await tx.quantityLine.updateMany({
                 where: { id: original.id },
                 data: { processed: { increment: line.quantity } },
               });
@@ -393,11 +430,13 @@ export async function executeQuantity(raw: unknown, user: Actor) {
                 );
                 break;
             }
-            await tx.quantityLine.create({
-              data: { eventId: event.id, ...line },
-            });
           }
-          await tx.auditLog.create({
+          if (movements.length)
+            await tx.stockMovement.createMany({ data: movements });
+          await tx.quantityLine.createMany({
+            data: input.items.map((line) => ({ eventId: event.id, ...line })),
+          });
+          await tx.auditLog.createMany({
             data: {
               action: input.type,
               actorId: user.id,

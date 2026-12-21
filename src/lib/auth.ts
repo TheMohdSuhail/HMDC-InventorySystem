@@ -20,17 +20,12 @@ export async function currentUser() {
     ttl: 12 * 60 * 60,
   });
   if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
-  const session = await db.session.findUnique({
-    where: { id: digest(token) },
-    include: { user: true },
-  });
-  return session && session.user.active && session.expiresAt > new Date()
-    ? {
-        id: session.user.id,
-        email: session.user.email,
-        role: session.user.role,
-      }
-    : null;
+  // One joined query: this runs on every request, so an extra round trip is costly.
+  const [user] = await db.$queryRaw<
+    { id: string; email: string; role: string }[]
+  >`SELECT u.id, u.email, u.role FROM Session s JOIN User u ON u.id = s.userId
+    WHERE s.id = ${digest(token)} AND s.expiresAt > ${new Date()} AND u.active = 1`;
+  return user ?? null;
 }
 export async function createSession(userId: string) {
   const token = randomBytes(32).toString("hex");

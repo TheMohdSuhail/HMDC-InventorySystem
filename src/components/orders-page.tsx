@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pencil, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -29,6 +29,9 @@ type Result = {
   counts: Record<string, number>;
 };
 
+// First page of the unfiltered list, shown at once when the page is opened again.
+let lastResult: { userId: string; result: Result } | null = null;
+
 /** Every order in the user's scope, with status tabs, filters and paging. */
 export default function OrdersPage({
   data,
@@ -40,7 +43,11 @@ export default function OrdersPage({
   const admin = data.user.role === "ADMIN";
   const [filters, setFilters] = useState<Filters>(blank);
   const [page, setPage] = useState(1);
-  const [result, setResult] = useState<Result | null>(null);
+  const [result, setResult] = useState<Result | null>(
+    lastResult?.userId === data.user.id ? lastResult.result : null,
+  );
+  // The remembered list is display-only until the first load replaces it.
+  const [fresh, setFresh] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [editing, setEditing] = useState<Order | null>(null);
@@ -56,16 +63,26 @@ export default function OrdersPage({
       // The last page can empty out after a delete or status change.
       if (!r.orders.length && p > 1) setPage(1);
       setResult(r);
+      setFresh(true);
+      if (p === 1 && !Object.values(f).some(Boolean))
+        lastResult = { userId: data.user.id, result: r };
       setError("");
     } catch (e) {
       if (n === seq.current) setError((e as Error).message);
     } finally {
       if (n === seq.current) setLoading(false);
     }
-  }, []);
+  }, [data.user.id]);
   // Reload shortly after typing stops, and whenever a filter or the page changes.
+  const opened = useRef(false);
   useEffect(() => {
-    const t = setTimeout(() => void load(filters, page), 250);
+    const t = setTimeout(
+      () => {
+        opened.current = true;
+        void load(filters, page);
+      },
+      opened.current ? 250 : 0,
+    );
     return () => clearTimeout(t);
   }, [filters, page, load]);
 
@@ -74,11 +91,25 @@ export default function OrdersPage({
     setPage(1);
   };
   const refresh = async () => {
-    await saved();
+    void saved();
     await load(filters, page);
   };
-  const productName = (id: string) =>
-    data.products.find((p) => p.id === id)?.name || id;
+  // The server returns the saved order, so its row changes without waiting for a reload.
+  const showSaved = (order: Order | null) => {
+    if (order)
+      setResult(
+        (r) =>
+          r && {
+            ...r,
+            orders: r.orders.map((o) => (o.id === order.id ? order : o)),
+          },
+      );
+  };
+  const productNames = useMemo(
+    () => new Map(data.products.map((p) => [p.id, p.name])),
+    [data.products],
+  );
+  const productName = (id: string) => productNames.get(id) || id;
   const ownerName = (id: string) =>
     id === CENTRAL
       ? "Central warehouse"
@@ -88,7 +119,12 @@ export default function OrdersPage({
   async function changeStatus(order: Order, status: string) {
     if (status === order.status) return;
     try {
-      await api("POST", "/api/orders", { action: "status", id: order.id, status });
+      const { order: updated } = (await api("POST", "/api/orders", {
+        action: "status",
+        id: order.id,
+        status,
+      })) as { order: Order };
+      showSaved(updated);
       toast.success(
         `${order.orderNo}: ${statusLabel(status)}${stockNote(order.status, status)}`,
       );
@@ -229,7 +265,7 @@ export default function OrdersPage({
         </p>
       ) : (
         <>
-          <div className="table-wrap">
+          <div className="table-wrap" inert={!fresh}>
             <table className="orders-table">
               <thead>
                 <tr>
@@ -351,15 +387,16 @@ export default function OrdersPage({
           productName={productName}
           close={() => setEditing(null)}
           save={async (orderNo, items) => {
-            await api("POST", "/api/orders", {
+            const { order } = (await api("POST", "/api/orders", {
               action: "update",
               id: editing.id,
               orderNo,
               items,
-            });
+            })) as { order: Order | null };
+            showSaved(order);
             toast.success("Order updated");
             setEditing(null);
-            await refresh();
+            void refresh();
           }}
         />
       )}

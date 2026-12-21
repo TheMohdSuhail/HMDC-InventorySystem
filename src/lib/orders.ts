@@ -5,7 +5,12 @@ import { db } from "./db";
 import { D } from "./math";
 import { InventoryError } from "./errors";
 import { quantity } from "./validation";
-import { CENTRAL, type Actor } from "./quantity";
+import {
+  CENTRAL,
+  lockProducts,
+  type Actor,
+  type LockedProduct,
+} from "./quantity";
 import {
   OPEN_STATUSES,
   ORDER_STATUSES,
@@ -40,6 +45,8 @@ export const scanSchema = z.object({
   code: z.string().trim().min(1).max(191),
   // Pieces added by this scan (default one).
   quantity: quantity.default("1"),
+  // Lets the browser resend a scan after a network error without counting it twice.
+  requestKey: z.string().uuid().optional(),
 });
 export const updateSchema = z.object({
   id: z.string().min(1).max(64),
@@ -66,7 +73,7 @@ export const teamSchema = z.object({
   active: z.boolean().default(true),
 });
 
-function canSell(user: Actor) {
+export function canSell(user: Actor) {
   ensure(
     user.role === "ADMIN" || user.role === "BRANCH_MANAGER",
     "Sales are not available for your role",
@@ -88,15 +95,30 @@ async function teamFor(tx: Tx, orderNo: string) {
   return member;
 }
 
-async function lockProducts(tx: Tx, ids: string[]) {
-  for (const id of [...new Set(ids)].sort())
-    await tx.$queryRaw`SELECT id FROM Product WHERE id = ${id} FOR UPDATE`;
+/** Adds a line to the order, or changes its quantity. */
+async function saveLine(
+  tx: Tx,
+  orderId: string,
+  productId: string,
+  quantity: string,
+  mode: "add" | "set",
+) {
+  const changed = await tx.salesOrderItem.updateMany({
+    where: { orderId, productId },
+    data: { quantity: mode === "add" ? { increment: quantity } : quantity },
+  });
+  if (!changed.count)
+    await tx.salesOrderItem.createMany({ data: { orderId, productId, quantity } });
 }
 
-/** Positive delta puts stock into the bucket, negative delta takes it out. */
+/**
+ * Positive delta puts stock into the bucket, negative delta takes it out.
+ * `products` are the rows returned by lockProducts.
+ */
 async function adjustStock(
   tx: Tx,
   order: { id: string; orderNo: string; ownerId: string },
+  products: Map<string, LockedProduct>,
   productId: string,
   delta: Decimal,
   actor: Actor,
@@ -104,7 +126,7 @@ async function adjustStock(
 ) {
   if (delta.isZero()) return;
   const damaged = bucket === "DAMAGED";
-  const product = await tx.product.findUnique({ where: { id: productId } });
+  const product = products.get(productId);
   ensure(product, "Product not found");
   if (delta.lt(0) && !damaged)
     ensure(product.active, `Product is archived: ${product.name}`);
@@ -119,7 +141,7 @@ async function adjustStock(
       changed.count === 1,
       `Not enough ${damaged ? "damaged " : ""}stock: ${product.name}`,
     );
-    await tx.stockMovement.create({
+    await tx.stockMovement.createMany({
       data: {
         productId,
         type: "ORDER",
@@ -147,28 +169,34 @@ async function adjustStock(
   }
 }
 
-async function run<T>(fn: (tx: Tx) => Promise<T>) {
-  for (let attempt = 0; attempt < 3; attempt++) {
+/** What was read went out of date before it was used: read it again. */
+export class StaleRead extends Error {}
+
+/** Runs `fn` again when it lost a race with another save (deadlock, lock wait, same key, stale read). */
+export async function retrying<T>(fn: () => Promise<T>) {
+  for (let attempt = 0; ; attempt++) {
     try {
-      return await db.$transaction(fn, {
-        isolationLevel: "Serializable",
-        timeout: 30000,
-        maxWait: 10000,
-      });
+      return await fn();
     } catch (e) {
-      if (
-        e instanceof Prisma.PrismaClientKnownRequestError &&
-        (["P2034", "P2002"].includes(e.code) ||
-          (e.code === "P2010" &&
-            ["1213", "1205"].includes(String(e.meta?.code)))) &&
-        attempt < 2
-      )
-        continue;
-      throw e;
+      const lostRace =
+        e instanceof StaleRead ||
+        (e instanceof Prisma.PrismaClientKnownRequestError &&
+          (["P2034", "P2002"].includes(e.code) ||
+            (e.code === "P2010" &&
+              ["1213", "1205", "1062"].includes(String(e.meta?.code)))));
+      if (!lostRace || attempt >= 2) throw e;
     }
   }
-  throw new InventoryError("Please retry the operation");
 }
+
+const run = <T>(fn: (tx: Tx) => Promise<T>) =>
+  retrying(() =>
+    db.$transaction(fn, {
+      isolationLevel: "Serializable",
+      timeout: 30000,
+      maxWait: 10000,
+    }),
+  );
 
 export async function findOrder(user: Actor, rawOrderNo: string) {
   canSell(user);
@@ -187,6 +215,17 @@ export async function scanToOrder(raw: unknown, user: Actor) {
   canSell(user);
   const input = scanSchema.parse(raw);
   return run(async (tx) => {
+    if (input.requestKey) {
+      const done = await tx.operation.findUnique({ where: { key: input.requestKey } });
+      if (done) {
+        // Already saved by an earlier attempt: return the order as it is now.
+        ensure(done.action === "ORDER_SCAN", "Request key already used");
+        const prior = JSON.parse(done.result) as { orderId: string; product: { id: string; name: string } };
+        const saved = await tx.salesOrder.findUnique({ where: { id: prior.orderId }, include: orderInclude });
+        ensure(saved, "This order was deleted after the scan was saved");
+        return { product: prior.product, order: saved, repeated: true };
+      }
+    }
     let order = await tx.salesOrder.findUnique({
       where: { orderNo: input.orderNo },
     });
@@ -231,7 +270,7 @@ export async function scanToOrder(raw: unknown, user: Actor) {
           createdById: user.id,
         },
       });
-      await tx.auditLog.create({
+      await tx.auditLog.createMany({
         data: {
           action: "ORDER_CREATE",
           reference: order.id,
@@ -240,18 +279,26 @@ export async function scanToOrder(raw: unknown, user: Actor) {
         },
       });
     }
-    await lockProducts(tx, [product.id]);
-    await adjustStock(tx, order, product.id, D(input.quantity).neg(), user);
-    await tx.salesOrderItem.upsert({
-      where: { orderId_productId: { orderId: order.id, productId: product.id } },
-      create: { orderId: order.id, productId: product.id, quantity: input.quantity },
-      update: { quantity: { increment: input.quantity } },
-    });
-    await tx.salesOrder.update({
+    const locked = await lockProducts(tx, [product.id]);
+    await adjustStock(tx, order, locked, product.id, D(input.quantity).neg(), user);
+    await saveLine(tx, order.id, product.id, input.quantity, "add");
+    await tx.salesOrder.updateMany({
       where: { id: order.id },
       data: { updatedAt: new Date() },
     });
+    if (input.requestKey)
+      await tx.operation.createMany({
+        data: {
+          key: input.requestKey,
+          action: "ORDER_SCAN",
+          result: JSON.stringify({
+            orderId: order.id,
+            product: { id: product.id, name: product.name },
+          }),
+        },
+      });
     return {
+      repeated: false,
       product: { id: product.id, name: product.name },
       order: await tx.salesOrder.findUniqueOrThrow({
         where: { id: order.id },
@@ -297,21 +344,18 @@ export async function updateOrder(raw: unknown, user: Actor) {
       order.status !== "DAMAGED" || wanted.size,
       `Order ${order.orderNo} is Damaged and its products are in damaged stock, so it cannot be deleted. Change its status first.`,
     );
-    await lockProducts(tx, [...wanted.keys(), ...current.keys()]);
+    const products = await lockProducts(tx, [...wanted.keys(), ...current.keys()]);
     for (const productId of new Set([...wanted.keys(), ...current.keys()])) {
       const before = current.get(productId) ?? D(0);
       const after = wanted.get(productId) ?? D(0);
-      if (open) await adjustStock(tx, order, productId, before.minus(after), user);
+      // Lines that did not change need no writes.
+      if (before.eq(after)) continue;
+      if (open) await adjustStock(tx, order, products, productId, before.minus(after), user);
       if (after.isZero())
         await tx.salesOrderItem.deleteMany({
           where: { orderId: order.id, productId },
         });
-      else
-        await tx.salesOrderItem.upsert({
-          where: { orderId_productId: { orderId: order.id, productId } },
-          create: { orderId: order.id, productId, quantity: after.toString() },
-          update: { quantity: after.toString() },
-        });
+      else await saveLine(tx, order.id, productId, after.toString(), "set");
     }
     const detail = JSON.stringify({
       orderNo: input.orderNo,
@@ -320,7 +364,7 @@ export async function updateOrder(raw: unknown, user: Actor) {
     });
     if (!wanted.size) {
       await tx.salesOrder.delete({ where: { id: order.id } });
-      await tx.auditLog.create({
+      await tx.auditLog.createMany({
         data: { action: "ORDER_DELETE", reference: order.id, actorId: user.id, detail },
       });
       return { order: null };
@@ -333,11 +377,11 @@ export async function updateOrder(raw: unknown, user: Actor) {
       });
       ensure(!clash, `Order ID ${input.orderNo} is already used`);
     }
-    await tx.salesOrder.update({
+    await tx.salesOrder.updateMany({
       where: { id: order.id },
       data: { orderNo: input.orderNo, teamMemberId, updatedAt: new Date() },
     });
-    await tx.auditLog.create({
+    await tx.auditLog.createMany({
       data: { action: "ORDER_EDIT", reference: order.id, actorId: user.id, detail },
     });
     return {
@@ -384,7 +428,7 @@ export async function saveTeamMember(raw: unknown, user: Actor) {
     const member = input.id
       ? await tx.teamMember.update({ where: { id: input.id }, data: values })
       : await tx.teamMember.create({ data: values });
-    await tx.auditLog.create({
+    await tx.auditLog.createMany({
       data: {
         action: input.id ? "TEAM_UPDATE" : "TEAM_CREATE",
         reference: member.id,
@@ -418,14 +462,14 @@ export async function setOrderStatus(raw: unknown, user: Actor) {
     const from = statusBucket(order.status);
     const to = statusBucket(input.status);
     if (from !== to) {
-      await lockProducts(tx, order.items.map((i) => i.productId));
+      const products = await lockProducts(tx, order.items.map((i) => i.productId));
       for (const item of order.items) {
         const q = D(item.quantity);
-        if (from) await adjustStock(tx, order, item.productId, q.neg(), user, from);
-        if (to) await adjustStock(tx, order, item.productId, q, user, to);
+        if (from) await adjustStock(tx, order, products, item.productId, q.neg(), user, from);
+        if (to) await adjustStock(tx, order, products, item.productId, q, user, to);
       }
     }
-    await tx.salesOrder.update({
+    await tx.salesOrder.updateMany({
       where: { id: order.id },
       data: {
         status: input.status,
@@ -433,7 +477,7 @@ export async function setOrderStatus(raw: unknown, user: Actor) {
         statusAt: new Date(),
       },
     });
-    await tx.auditLog.create({
+    await tx.auditLog.createMany({
       data: {
         action: "ORDER_STATUS",
         reference: order.id,
@@ -544,7 +588,7 @@ export async function deleteTeamMember(raw: unknown, user: Actor) {
       `${member.name} (${member.code}) has ${orders} order(s), so they cannot be deleted. Edit and untick "Active" to disable them instead.`,
     );
     await tx.teamMember.delete({ where: { id } });
-    await tx.auditLog.create({
+    await tx.auditLog.createMany({
       data: {
         action: "TEAM_DELETE",
         reference: id,

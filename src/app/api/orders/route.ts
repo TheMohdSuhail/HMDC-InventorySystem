@@ -12,8 +12,15 @@ import {
   setOrderStatus,
   updateOrder,
 } from "@/lib/orders";
+import { saveScanBatch } from "@/lib/order-batch";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+
+/** The database could not be reached, or did not answer in time. */
+const databaseDown = (e: unknown) =>
+  e instanceof Prisma.PrismaClientInitializationError ||
+  (e instanceof Prisma.PrismaClientKnownRequestError &&
+    ["P1001", "P1002", "P1008", "P1017", "P2024"].includes(e.code));
 
 function failure(e: unknown) {
   const error =
@@ -23,18 +30,23 @@ function failure(e: unknown) {
         ? e.issues.map((i) => i.message).join("; ")
         : e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002"
           ? "This order ID is already used"
-          : "Unable to save. Refresh and retry.";
-  if (!(e instanceof InventoryError || e instanceof z.ZodError))
-    console.error("Order operation failed", e instanceof Error ? e.name : "error");
-  return NextResponse.json({ error }, { status: 400 });
+          : databaseDown(e)
+            ? "The database is not reachable right now"
+            : "Unable to save. Refresh and retry.";
+  const known = e instanceof InventoryError || e instanceof z.ZodError;
+  if (!known)
+    console.error("Order operation failed", e instanceof Error ? `${e.name}: ${e.message}` : "error");
+  // 400 = the request itself is wrong (don't retry); 503 = server/database trouble (safe to retry).
+  const duplicate = e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002";
+  return NextResponse.json({ error }, { status: known ? 400 : duplicate ? 409 : 503 });
 }
 
 /** GET /api/orders?no=TRL1023 — load an existing order (or null if new). */
 export async function GET(request: Request) {
-  const user = await currentUser();
-  if (!user)
-    return NextResponse.json({ error: "Please log in" }, { status: 401 });
   try {
+    const user = await currentUser();
+    if (!user)
+      return NextResponse.json({ error: "Please log in" }, { status: 401 });
     const params = new URL(request.url).searchParams;
     if (params.has("list"))
       return NextResponse.json(
@@ -65,14 +77,16 @@ export async function GET(request: Request) {
   }
 }
 
-/** POST { action: "scan" | "update" | "delete", ... } */
+/** POST { action: "scans" | "scan" | "update" | "status" | "delete", ... } */
 export async function POST(request: Request) {
-  const user = await currentUser();
-  if (!user)
-    return NextResponse.json({ error: "Please log in" }, { status: 401 });
   try {
+    const user = await currentUser();
+    if (!user)
+      return NextResponse.json({ error: "Please log in" }, { status: 401 });
     checkOrigin(request);
     const body = await request.json();
+    if (body?.action === "scans")
+      return NextResponse.json(await saveScanBatch(body, user));
     if (body?.action === "scan")
       return NextResponse.json(await scanToOrder(body, user));
     if (body?.action === "update")

@@ -49,6 +49,11 @@ import SalesDashboard from "./sales-dashboard";
 import type { Workspace } from "@/lib/workspace";
 import type { QuantityInput } from "@/lib/quantity";
 import { D } from "@/lib/math";
+import {
+  clearWorkspaceCache,
+  readWorkspaceCache,
+  saveWorkspaceCache,
+} from "@/lib/browser-cache";
 import type { Prisma } from "@prisma/client";
 const Scanner = dynamic(() => import("./scanner"), { ssr: false });
 const BulkProducts = dynamic(() => import("./bulk-products"), { ssr: false });
@@ -162,8 +167,11 @@ function Modal({
     </dialog>
   );
 }
-export default function QuantityApp() {
+export default function QuantityApp({ userId }: { userId: string }) {
   const [data, setData] = useState<Data | null>(null);
+  // When set, `data` is this browser's saved copy from that time, not yet refreshed.
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [visibleEvents, setVisibleEvents] = useState(50);
   const [error, setError] = useState("");
   const [loggingOut, setLoggingOut] = useState(false);
   const [page, setPage] = useState("Dashboard");
@@ -187,13 +195,15 @@ export default function QuantityApp() {
       const r = await fetch("/api/auth", { method: "DELETE" });
       if (!r.ok && r.status !== 401)
         throw new Error("Unable to log out. Please try again.");
+      await clearWorkspaceCache();
       location.replace("/login");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Unable to log out");
       setLoggingOut(false);
     }
   }
-  const load = useCallback(async () => {
+  const loaded = useRef(false);
+  const loadOnce = useCallback(async () => {
     try {
       const r = await fetch("/api/data", { cache: "no-store" });
       if (r.status === 401) {
@@ -202,15 +212,39 @@ export default function QuantityApp() {
       }
       const result = await r.json();
       if (!r.ok) throw new Error(result.error);
+      loaded.current = true;
       setData(result);
+      setSavedAt(null);
       setError("");
+      void saveWorkspaceCache(userId, result);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to load inventory");
     }
-  }, []);
+  }, [userId]);
+  // One request at a time. A call made while one is running waits for a single
+  // follow-up request, so it always gets data read after the caller's save.
+  const running = useRef<Promise<void> | null>(null);
+  const queued = useRef<Promise<void> | null>(null);
+  const load = useCallback((): Promise<void> => {
+    const start = () =>
+      (running.current = loadOnce().finally(() => {
+        running.current = null;
+      }));
+    if (!running.current) return start();
+    return (queued.current ??= running.current.then(() => {
+      queued.current = null;
+      return start();
+    }));
+  }, [loadOnce]);
   useEffect(() => {
+    // Show this browser's saved copy at once; the fresh data replaces it.
+    void readWorkspaceCache<Data>(userId).then((entry) => {
+      if (!entry || loaded.current) return;
+      setData(entry.data);
+      setSavedAt(entry.at);
+    });
     void load();
-  }, [load]);
+  }, [load, userId]);
   useEffect(() => {
     const h = location.hash.slice(1);
     if (h) setPage(decodeURIComponent(h));
@@ -285,8 +319,8 @@ export default function QuantityApp() {
       v?.toLowerCase().includes(search.toLowerCase()),
     ),
   );
-  const names = (id: string) =>
-    data.products.find((p) => p.id === id)?.name || id;
+  const productNames = new Map(data.products.map((p) => [p.id, p.name]));
+  const names = (id: string) => productNames.get(id) || id;
   const owner = (id: string) =>
     id === "CENTRAL"
       ? "Central warehouse"
@@ -495,7 +529,7 @@ export default function QuantityApp() {
             </tr>
           </thead>
           <tbody>
-            {events.map((e) => (
+            {events.slice(0, visibleEvents).map((e) => (
               <tr key={e.id}>
                 <td>
                   {date(e.createdAt)}
@@ -530,6 +564,14 @@ export default function QuantityApp() {
             ))}
           </tbody>
         </table>
+        {events.length > visibleEvents && (
+          <button
+            className="secondary"
+            onClick={() => setVisibleEvents((n) => n + 50)}
+          >
+            Show 50 more entries ({visibleEvents} of {events.length})
+          </button>
+        )}
         {!events.length && <p className="empty">No operations recorded yet</p>}
       </div>
     );
@@ -557,6 +599,7 @@ export default function QuantityApp() {
                 location.hash = encodeURIComponent(n.name);
                 setSearch("");
                 setSalesQuery("");
+                setVisibleEvents(50);
               }}
             >
               <n.icon size={18} />
@@ -594,7 +637,11 @@ export default function QuantityApp() {
               {loggingOut ? "Logging out..." : "Log out"}
             </button>
             <span className="small muted" role="status">
-              {manufacturer ? "Production connected" : "Inventory connected"}
+              {savedAt
+                ? `${error ? "Not updated" : "Updating"} — showing data from ${date(new Date(savedAt).toISOString())}`
+                : manufacturer
+                  ? "Production connected"
+                  : "Inventory connected"}
             </span>
             <button
               aria-label={
@@ -609,7 +656,13 @@ export default function QuantityApp() {
             </button>
           </div>
         </header>
-        <div className="content">
+        {/* A saved copy can be looked at but not acted on until it is refreshed: edit
+            forms submit whole values, so old numbers must not be saved back. Sale
+            entry only adds scans and Orders loads its own rows, so both stay usable. */}
+        <div
+          className="content"
+          inert={savedAt !== null && !["Sales", "Orders"].includes(safePage)}
+        >
           <div className="page-head">
             <div>
               <p className="eyebrow">{data.settings.name}</p>
@@ -704,6 +757,7 @@ export default function QuantityApp() {
               key={salesQuery}
               data={data}
               saved={load}
+              stale={savedAt !== null}
               initialQuery={salesQuery}
             />
           )}
@@ -1166,7 +1220,12 @@ function ProductForm({
                 barcode,
                 active: fd.get("active") === "on",
               },
-              stock: fd.get("stock"),
+              // Send the quantity only when it was edited; otherwise a sale made
+              // while this form was open would be overwritten with the old number.
+              stock:
+                p && fd.get("stock") === String(Number(p.stock ?? 0))
+                  ? undefined
+                  : fd.get("stock"),
             });
             await saved();
             close();
@@ -1530,7 +1589,8 @@ function BatchForm({
           notes,
           items,
         });
-      await saved();
+      // Already saved on the server: refresh the screen in the background.
+      void saved();
       close();
       toast.success("Stock operation saved");
     } catch (e) {

@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  FileUp,
   FolderOpen,
   Minus,
   Pencil,
@@ -11,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useSalesOutbox } from "./sales-outbox";
 import dynamic from "next/dynamic";
 import type { Prisma } from "@prisma/client";
 import type { Workspace } from "@/lib/workspace";
@@ -27,6 +29,7 @@ import {
 } from "@/lib/order-id";
 
 const Scanner = dynamic(() => import("./scanner"), { ssr: false });
+const OrderImport = dynamic(() => import("./order-import"), { ssr: false });
 
 type Json<T> = T extends Date
   ? string
@@ -65,10 +68,13 @@ export async function api(method: "GET" | "POST", url: string, body?: unknown) {
   return result;
 }
 
+// Opening an audio context is slow enough to feel on every scan, so one is kept.
+let audio: AudioContext | undefined;
 // Short beep so the user knows a scan landed without looking at the screen.
 function beep(ok: boolean) {
   try {
-    const ctx = new AudioContext();
+    const ctx = (audio ??= new AudioContext());
+    if (ctx.state === "suspended") void ctx.resume();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.frequency.value = ok ? 1200 : 300;
@@ -76,7 +82,6 @@ function beep(ok: boolean) {
     osc.connect(gain).connect(ctx.destination);
     osc.start();
     osc.stop(ctx.currentTime + (ok ? 0.08 : 0.3));
-    osc.onended = () => void ctx.close();
   } catch {}
 }
 
@@ -135,10 +140,13 @@ export function StatusBadge({ status }: { status: string }) {
 export function SalesPage({
   data,
   saved,
+  stale = false,
   initialQuery = "",
 }: {
   data: Data;
   saved: () => Promise<void> | void;
+  /** `data` is a saved copy: recent orders must not be edited from it. */
+  stale?: boolean;
   initialQuery?: string;
 }) {
   const admin = data.user.role === "ADMIN";
@@ -151,9 +159,9 @@ export function SalesPage({
   const [qty, setQty] = useState("1");
   const qtyRef = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState<Status>(null);
-  const [pending, setPending] = useState(0);
   const [editing, setEditing] = useState<Order | null>(null);
   const [camera, setCamera] = useState<"order" | "product" | null>(null);
+  const [importing, setImporting] = useState(false);
   const [query, setQuery] = useState(initialQuery);
   const [statusFilter, setStatusFilter] = useState("");
   const [memberFilter, setMemberFilter] = useState("");
@@ -162,8 +170,8 @@ export function SalesPage({
   const searchRef = useRef<HTMLElement>(null);
   const orderRef = useRef<HTMLInputElement>(null);
   const codeRef = useRef<HTMLInputElement>(null);
-  const queue = useRef<Promise<void>>(Promise.resolve());
-  const inFlight = useRef(0);
+  // The order entry being scanned; each opening of a new order ID gets its own.
+  const entryRef = useRef("");
 
   const team = useMemo(
     () => new Map(data.team.map((m) => [m.code, m])),
@@ -174,13 +182,24 @@ export function SalesPage({
     [data.products],
   );
   const productCodes = useMemo(() => {
-    const codes = new Set<string>();
-    for (const p of data.products) {
-      if (p.barcode) codes.add(p.barcode);
-      if (p.sku) codes.add(p.sku);
-    }
+    // Barcode wins over SKU, SKU over name, as on the server.
+    const codes = new Map<string, string>();
+    for (const p of data.products) codes.set(p.name, p.name);
+    for (const p of data.products) if (p.sku) codes.set(p.sku, p.name);
+    for (const p of data.products) if (p.barcode) codes.set(p.barcode, p.name);
     return codes;
   }, [data.products]);
+  // Suggestions while a product name is typed; scanned barcodes and SKUs need none.
+  const suggestions = useMemo(() => {
+    const typed = code.replace(/^[\d.]+\s*\*\s*/, "");
+    const text = typed.trim().toLowerCase();
+    if (text.length < 2 || !/[^\d]/.test(text) || productCodes.has(typed.trim())) return [];
+    const amount = code.slice(0, code.length - typed.length);
+    return data.products
+      .filter((p) => p.active && p.name.toLowerCase().includes(text))
+      .slice(0, 8)
+      .map((p) => ({ id: p.id, value: amount + p.name }));
+  }, [code, data.products, productCodes]);
   const branches = data.users.filter(
     (u) => u.role === "BRANCH_MANAGER" && u.active,
   );
@@ -191,6 +210,64 @@ export function SalesPage({
   const productName = (id: string) => products.get(id)?.name || id;
 
   const activeRef = useRef("");
+  const outbox = useSalesOutbox<Order>(data.user.id, {
+    saved(job, result) {
+      if (entryRef.current === job.entry && result.order) setCurrent(result.order);
+      const line = result.order?.items.find((i) => i.productId === result.product.id);
+      if (activeRef.current === job.orderNo)
+        setStatus({
+          kind: "ok",
+          text: `Saved: +${fmt(job.quantity)} ${result.product.name}${line ? ` — now ${fmt(line.quantity)}` : ""} in ${job.orderNo}`,
+        });
+    },
+    rejected(job, error) {
+      beep(false);
+      // Scans behind a duplicate order ID were already announced once.
+      const quiet = job.kind === "scan" && error.startsWith("Duplicate order ID");
+      const text =
+        job.kind === "scan"
+          ? `Not saved: ${job.code} in ${job.orderNo} — ${error}`
+          : `Order ${job.orderNo}: ${error}`;
+      setStatus({ kind: "error", text });
+      if (!quiet) toast.error(text, { duration: 8000 });
+      if (job.kind === "check" && entryRef.current === job.entry) newOrder();
+    },
+    duplicate(job, order) {
+      beep(false);
+      const text = `Duplicate entry: order ${job.orderNo} is already saved${order ? ` (${statusLabel(order.status)}, ${order.items.length} products, ${when(order.createdAt)})` : ""}. Scans made for it were NOT added — see "Not saved" below. Use Open on that order to add more products.`;
+      toast.error(text, { duration: 10000 });
+      if (entryRef.current === job.entry) {
+        newOrder();
+        setStatus({ kind: "error", text });
+      }
+    },
+    idle() {
+      // Reloading the whole workspace competes with saving, so wait for a pause in scanning.
+      clearTimeout(reload.current);
+      reload.current = setTimeout(() => {
+        reload.current = undefined;
+        latest.current();
+      }, 1500);
+    },
+  });
+  const reload = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const latest = useRef(() => {});
+  latest.current = () => {
+    void saved();
+    void refreshSearch();
+  };
+  // Leaving the page must not lose the pending reload.
+  const savedRef = useRef(saved);
+  savedRef.current = saved;
+  useEffect(
+    () => () => {
+      if (reload.current === undefined) return;
+      clearTimeout(reload.current);
+      reload.current = undefined;
+      void savedRef.current();
+    },
+    [],
+  );
   useEffect(() => {
     if (initialQuery) searchRef.current?.scrollIntoView({ behavior: "smooth" });
     else orderRef.current?.focus();
@@ -238,7 +315,7 @@ export function SalesPage({
    * Validates the order ID and moves to the product box. An ID that is already
    * saved is a duplicate entry unless it was opened on purpose (`reopen`).
    */
-  async function openOrder(raw: string, reopen = false) {
+  function openOrder(raw: string, reopen = false) {
     if (isNextRow(raw)) return newOrder();
     const no = normalizeOrderNo(raw);
     if (!no) return;
@@ -264,41 +341,33 @@ export function SalesPage({
       orderRef.current?.select();
       return;
     }
-    try {
-      const { order } = (await api(
-        "GET",
-        `/api/orders?no=${encodeURIComponent(no)}`,
-      )) as { order: Order | null };
-      if (order && !reopen) {
-        beep(false);
-        const text = `Duplicate entry: order ${no} is already saved (${statusLabel(order.status)}, ${order.items.length} products, ${when(order.createdAt)}). Use Open on that order to add more products.`;
-        setStatus({ kind: "error", text });
-        toast.error(text, { duration: 8000 });
-        setCode("");
-        // Stay on the order being scanned, if any; otherwise ask for another ID.
-        if (activeRef.current) codeRef.current?.focus();
-        else orderRef.current?.select();
-        return;
-      }
-      setCurrent(order);
-      setActiveNo(no);
-      setOrderInput(no);
-      setCode("");
-      setStatus({
-        kind: "info",
-        text: order
-          ? `Order ${no} (${member.name}) opened — scan more products to add.`
-          : `New order ${no} for ${member.name} — scan products.`,
-      });
-      codeRef.current?.focus();
-    } catch (e) {
-      beep(false);
-      setStatus({ kind: "error", text: (e as Error).message });
-      orderRef.current?.select();
-    }
+    // Move on at once; the server check runs in the background, ahead of this order's scans.
+    const entry = crypto.randomUUID();
+    entryRef.current = entry;
+    activeRef.current = no;
+    setCurrent(null);
+    setActiveNo(no);
+    setOrderInput(no);
+    setCode("");
+    setStatus({
+      kind: "info",
+      text: reopen
+        ? `Order ${no} (${member.name}) opened — scan more products to add.`
+        : `Order ${no} for ${member.name} — scan products.`,
+    });
+    codeRef.current?.focus();
+    if (reopen)
+      void api("GET", `/api/orders?no=${encodeURIComponent(no)}`)
+        .then(({ order }: { order: Order | null }) => {
+          if (entryRef.current === entry) setCurrent(order);
+        })
+        .catch(() => {});
+    else outbox.add({ kind: "check", entry, orderNo: no });
   }
 
   function newOrder() {
+    entryRef.current = "";
+    activeRef.current = "";
     setActiveNo("");
     setCurrent(null);
     setOrderInput("");
@@ -346,37 +415,18 @@ export function SalesPage({
       void openOrder(value);
       return;
     }
-    const orderNo = activeNo;
-    inFlight.current++;
-    setPending(inFlight.current);
-    queue.current = queue.current.then(async () => {
-      try {
-        const result = (await api("POST", "/api/orders", {
-          action: "scan",
-          orderNo,
-          ownerId,
-          code: value,
-          quantity: pieces,
-        })) as { order: Order; product: { id: string; name: string } };
-        // Ignore late results if the user already moved to another order.
-        if (activeRef.current === orderNo) setCurrent(result.order);
-        const line = result.order.items.find(
-          (i) => i.productId === result.product.id,
-        );
-        beep(true);
-        setStatus({
-          kind: "ok",
-          text: `Saved: +${fmt(pieces)} ${result.product.name} — now ${fmt(line?.quantity)} in ${orderNo}`,
-        });
-      } catch (e) {
-        beep(false);
-        setStatus({ kind: "error", text: (e as Error).message });
-      } finally {
-        inFlight.current--;
-        setPending(inFlight.current);
-        if (inFlight.current === 0) void saved();
-      }
+    clearTimeout(reload.current);
+    outbox.add({
+      kind: "scan",
+      entry: entryRef.current,
+      orderNo: activeNo,
+      ownerId,
+      code: value,
+      quantity: pieces,
     });
+    // Beep now so the operator keeps going; a failure later gives the error tone.
+    beep(true);
+    setStatus({ kind: "info", text: `Queued: +${fmt(pieces)} ${productCodes.get(value) ?? value} — saving in background` });
   }
 
   async function update(order: Order, items: { productId: string; quantity: string }[], orderNo = order.orderNo) {
@@ -393,12 +443,18 @@ export function SalesPage({
         setOrderInput(result.order.orderNo);
       }
     }
-    await saved();
+    // The answer already holds the saved order; the rest of the screen catches up on its own.
+    void saved();
     void refreshSearch();
     return result.order;
   }
 
   async function setQuantity(order: Order, productId: string, quantity: string) {
+    // An edit sends every line, so it would undo scans that are still being saved.
+    if (outbox.jobs.some((j) => j.orderNo === order.orderNo)) {
+      setStatus({ kind: "error", text: "Scans for this order are still being saved. Change the quantity in a moment." });
+      return;
+    }
     try {
       await update(
         order,
@@ -427,7 +483,7 @@ export function SalesPage({
       toast.success(
         `${order.orderNo}: ${statusLabel(status)}${stockNote(order.status, status)}`,
       );
-      await saved();
+      void saved();
       void refreshSearch();
     } catch (e) {
       toast.error((e as Error).message, { duration: 8000 });
@@ -506,7 +562,7 @@ export function SalesPage({
     try {
       await api("POST", "/api/orders", { action: "delete", id: order.id });
       if (current?.id === order.id) newOrder();
-      await saved();
+      void saved();
       void refreshSearch();
       toast.success(`Order ${order.orderNo} deleted`);
     } catch (e) {
@@ -518,15 +574,26 @@ export function SalesPage({
   const pieces = (o: Order) =>
     o.items.reduce((n, i) => n + Number(i.quantity), 0);
   const recent = data.orders.slice(0, 3);
+  const waiting = outbox.jobs.filter((j) => j.kind === "scan").filter((j) => j.entry === entryRef.current);
   return (
     <>
       <div className="sales-layout">
       <section className="panel sales-entry">
         <div className="section-head">
           <h2>Sale entry</h2>
-          <a className="export-link" href="/api/export?type=orders">
-            Download orders Excel
-          </a>
+          <div className="sales-head-actions">
+            <button
+              type="button"
+              className="secondary"
+              disabled={!data.team.length}
+              onClick={() => setImporting(true)}
+            >
+              <FileUp size={16} aria-hidden /> Upload Excel
+            </button>
+            <a className="export-link" href="/api/export?type=orders">
+              Download orders Excel
+            </a>
+          </div>
         </div>
         {!data.team.length && (
           <p className="error" role="alert">
@@ -614,9 +681,10 @@ export function SalesPage({
                 ref={codeRef}
                 className="scan-input"
                 value={code}
+                list="sale-products"
                 disabled={!activeNo}
                 placeholder={
-                  activeNo ? "Scan product — saves instantly" : "Enter order ID first"
+                  activeNo ? "Scan product or type its name" : "Enter order ID first"
                 }
                 autoComplete="off"
                 spellCheck={false}
@@ -629,6 +697,11 @@ export function SalesPage({
                   if (e.key === "Escape") newOrder();
                 }}
               />
+              <datalist id="sale-products">
+                {suggestions.map((p) => (
+                  <option key={p.id} value={p.value} />
+                ))}
+              </datalist>
               <button
                 type="button"
                 className="secondary icon-button"
@@ -640,8 +713,8 @@ export function SalesPage({
               </button>
             </div>
             <span className="small muted">
-              {pending
-                ? `Saving ${pending}…`
+              {outbox.jobs.length
+                ? `Saving in background: ${outbox.jobs.filter((j) => j.kind === "scan").length} scan(s)… keep scanning`
                 : "Set Qty first for many pieces (or type 12*barcode). Scan \"Next Row\" or the next order ID to start a new order. Esc = new order."}
             </span>
           </label>
@@ -662,7 +735,9 @@ export function SalesPage({
                 <span className="small muted">
                   {current
                     ? `· ${ownerName(current.ownerId)} · ${current.items.length} products · ${fmt(pieces(current))} pcs`
-                    : "· nothing scanned yet"}
+                    : waiting.length
+                      ? "· saving…"
+                      : "· nothing scanned yet"}
                 </span>
               </h3>
               <button className="secondary" onClick={newOrder}>
@@ -678,9 +753,57 @@ export function SalesPage({
             )}
           </div>
         )}
+        {activeNo && waiting.length > 0 && (
+            <ul className="pending-scans" aria-label="Scans saving in background">
+              {waiting.map((j) => (
+                <li key={j.id}>
+                  <span className="spinner-dot" aria-hidden /> Saving {fmt(j.quantity)} × {productCodes.get(j.code) ?? j.code}
+                </li>
+              ))}
+            </ul>
+          )}
+        {outbox.problem && outbox.jobs.length > 0 && (
+          <p className="sales-status error outbox-problem" role="alert">
+            {outbox.jobs.length} waiting to save — {outbox.problem}. Your scans are kept on this device and will save
+            automatically.{" "}
+            <button type="button" className="link-button" onClick={outbox.retryNow}>
+              Retry now
+            </button>
+          </p>
+        )}
+        {outbox.failed.length > 0 && (
+          <div className="not-saved" role="region" aria-label="Scans not saved">
+            <h3>
+              Not saved ({outbox.failed.length}) <span className="small muted">— fix and retry, or remove</span>
+            </h3>
+            <ul>
+              {outbox.failed.map((f) => (
+                <li key={f.id}>
+                  <div>
+                    <strong>{f.orderNo}</strong> · {fmt(f.quantity)} × {f.code}
+                    <div className="small error-text">{f.error}</div>
+                  </div>
+                  <div className="not-saved-actions">
+                    <button type="button" className="secondary" onClick={() => outbox.retry(f.id)}>
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="danger icon-button"
+                      aria-label={`Remove ${f.code} from not saved list`}
+                      onClick={() => outbox.remove(f.id)}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </section>
 
-      <aside className="panel sales-recent">
+      <aside className="panel sales-recent" inert={stale}>
         <h2>Last 3 entries</h2>
         {!recent.length && <p className="empty">No sales recorded yet</p>}
         <div className="recent-orders">{recent.map(orderCard)}</div>
@@ -755,6 +878,14 @@ export function SalesPage({
             toast.success("Order updated");
             setEditing(null);
           }}
+        />
+      )}
+      {importing && (
+        <OrderImport
+          ownerId={admin ? ownerId : data.user.id}
+          ownerName={ownerName(admin ? ownerId : data.user.id)}
+          close={() => setImporting(false)}
+          saved={saved}
         />
       )}
       {camera && (

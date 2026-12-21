@@ -1,12 +1,15 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Leaf, ArrowRight, ShieldCheck } from "lucide-react";
 import { PasswordInput } from "@/components/password-input";
+import { clearWorkspaceCache } from "@/lib/browser-cache";
 export default function Login() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const router = useRouter();
+  // Signed out or session expired: leave no business data in this browser.
+  useEffect(() => void clearWorkspaceCache(), []);
   return (
     <main className="login">
       <div className="login-intro">
